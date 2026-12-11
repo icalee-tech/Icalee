@@ -1,0 +1,1075 @@
+name: ‎.github/workflows/build.yml
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate project
+        run: |
+          set -e
+          mkdir -p 'app'
+          cat > 'app/build.gradle.kts' <<'__IPTV_EOF__'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.iptvplayer"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.iptvplayer"
+                  minSdk = 21
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+              buildFeatures {
+                  viewBinding = true
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("androidx.recyclerview:recyclerview:1.3.2")
+              implementation("androidx.activity:activity-ktx:1.9.1")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
+
+              implementation("androidx.media3:media3-exoplayer:1.4.1")
+              implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
+              implementation("androidx.media3:media3-ui:1.4.1")
+
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+              implementation("io.coil-kt:coil:2.7.0")
+          }
+          __IPTV_EOF__
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'__IPTV_EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+              <uses-feature android:name="android.software.leanback" android:required="false" />
+
+              <application
+                  android:allowBackup="true"
+                  android:banner="@drawable/banner"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.IPTV"
+                  android:usesCleartextTraffic="true">
+
+                  <activity
+                      android:name=".ui.MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="stateHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".ui.PlayerActivity"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode"
+                      android:exported="false"
+                      android:screenOrientation="sensorLandscape" />
+              </application>
+          </manifest>
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/java/com/example/iptvplayer/data'
+          cat > 'app/src/main/java/com/example/iptvplayer/data/Channel.kt' <<'__IPTV_EOF__'
+          package com.example.iptvplayer.data
+
+          data class Channel(
+              val id: String,
+              val name: String,
+              val url: String,
+              val logo: String?,
+              val group: String
+          )
+
+          /** Antrian channel yang sedang tampil di daftar; dipakai PlayerActivity untuk zapping. */
+          object ChannelStore {
+              @Volatile
+              var queue: List<Channel> = emptyList()
+          }
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/java/com/example/iptvplayer/data'
+          cat > 'app/src/main/java/com/example/iptvplayer/data/M3uParser.kt' <<'__IPTV_EOF__'
+          package com.example.iptvplayer.data
+
+          object M3uParser {
+              private val attrRegex = Regex("""([\w-]+)="([^"]*)"""")
+              private const val DEFAULT_GROUP = "Lainnya"
+
+              fun parse(text: String): List<Channel> {
+                  val out = ArrayList<Channel>()
+                  var name: String? = null
+                  var logo: String? = null
+                  var group = DEFAULT_GROUP
+
+                  for (raw in text.lineSequence()) {
+                      val line = raw.trim()
+                      when {
+                          line.startsWith("#EXTINF", ignoreCase = true) -> {
+                              val attrs = attrRegex.findAll(line).associate {
+                                  it.groupValues[1].lowercase() to it.groupValues[2]
+                              }
+                              logo = attrs["tvg-logo"]?.takeIf { it.isNotBlank() }
+                              group = attrs["group-title"]?.takeIf { it.isNotBlank() } ?: DEFAULT_GROUP
+
+                              // Nama channel = teks setelah koma terakhir di luar atribut.
+                              val from = line.lastIndexOf('"').coerceAtLeast(0)
+                              val comma = line.indexOf(',', from)
+                              val title = if (comma >= 0) line.substring(comma + 1).trim() else ""
+                              name = title.ifEmpty { attrs["tvg-name"] ?: "Channel" }
+                          }
+                          line.isEmpty() || line.startsWith("#") -> Unit
+                          else -> {
+                              val n = name
+                              if (n != null) {
+                                  out += Channel(
+                                      id = line.hashCode().toString(),
+                                      name = n,
+                                      url = line,
+                                      logo = logo,
+                                      group = group
+                                  )
+                              }
+                              name = null
+                              logo = null
+                              group = DEFAULT_GROUP
+                          }
+                      }
+                  }
+                  return out
+              }
+          }
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/java/com/example/iptvplayer/data'
+          cat > 'app/src/main/java/com/example/iptvplayer/data/PlaylistRepository.kt' <<'__IPTV_EOF__'
+          package com.example.iptvplayer.data
+
+          import android.content.Context
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import java.io.File
+          import java.io.IOException
+          import java.util.concurrent.TimeUnit
+
+          class PlaylistRepository(context: Context) {
+
+              private val prefs = context.getSharedPreferences("iptv", Context.MODE_PRIVATE)
+              private val cacheFile = File(context.filesDir, "playlist.m3u")
+              private val client = OkHttpClient.Builder()
+                  .connectTimeout(15, TimeUnit.SECONDS)
+                  .readTimeout(60, TimeUnit.SECONDS)
+                  .followRedirects(true)
+                  .followSslRedirects(true)
+                  .build()
+
+              val playlistUrl: String?
+                  get() = prefs.getString(KEY_URL, null)
+
+              fun setPlaylist(url: String) {
+                  prefs.edit().putString(KEY_URL, url).apply()
+                  cacheFile.delete()
+              }
+
+              fun isFavorite(id: String): Boolean =
+                  prefs.getStringSet(KEY_FAV, emptySet())?.contains(id) == true
+
+              fun toggleFavorite(id: String) {
+                  val set = (prefs.getStringSet(KEY_FAV, emptySet()) ?: emptySet()).toMutableSet()
+                  if (!set.add(id)) set.remove(id)
+                  prefs.edit().putStringSet(KEY_FAV, set).apply()
+              }
+
+              suspend fun load(forceRefresh: Boolean): List<Channel> = withContext(Dispatchers.IO) {
+                  val url = playlistUrl ?: return@withContext emptyList()
+                  if (!forceRefresh && cacheFile.exists()) {
+                      return@withContext M3uParser.parse(cacheFile.readText())
+                  }
+                  val request = Request.Builder().url(url).build()
+                  client.newCall(request).execute().use { response ->
+                      if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+                      val body = response.body?.string() ?: throw IOException("Respons kosong")
+                      cacheFile.writeText(body)
+                      M3uParser.parse(body)
+                  }
+              }
+
+              private companion object {
+                  const val KEY_URL = "playlist_url"
+                  const val KEY_FAV = "favorites"
+              }
+          }
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/java/com/example/iptvplayer/ui'
+          cat > 'app/src/main/java/com/example/iptvplayer/ui/CategoryAdapter.kt' <<'__IPTV_EOF__'
+          package com.example.iptvplayer.ui
+
+          import android.view.LayoutInflater
+          import android.view.ViewGroup
+          import androidx.recyclerview.widget.RecyclerView
+          import com.example.iptvplayer.databinding.ItemCategoryBinding
+
+          class CategoryAdapter(
+              private val onSelected: (String) -> Unit
+          ) : RecyclerView.Adapter<CategoryAdapter.VH>() {
+
+              class VH(val b: ItemCategoryBinding) : RecyclerView.ViewHolder(b.root)
+
+              private var items: List<String> = emptyList()
+              private var selected: String = ""
+
+              fun submit(list: List<String>, selectedItem: String) {
+                  items = list
+                  selected = selectedItem
+                  notifyDataSetChanged()
+              }
+
+              override fun getItemCount() = items.size
+
+              override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) =
+                  VH(ItemCategoryBinding.inflate(LayoutInflater.from(parent.context), parent, false))
+
+              override fun onBindViewHolder(holder: VH, position: Int) {
+                  val cat = items[position]
+                  holder.b.root.text = cat
+                  holder.b.root.isSelected = cat == selected
+                  holder.b.root.setOnClickListener {
+                      val pos = holder.bindingAdapterPosition
+                      if (pos == RecyclerView.NO_POSITION) return@setOnClickListener
+                      val old = items.indexOf(selected)
+                      selected = cat
+                      if (old >= 0) notifyItemChanged(old)
+                      notifyItemChanged(pos)
+                      onSelected(cat)
+                  }
+              }
+          }
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/java/com/example/iptvplayer/ui'
+          cat > 'app/src/main/java/com/example/iptvplayer/ui/ChannelAdapter.kt' <<'__IPTV_EOF__'
+          package com.example.iptvplayer.ui
+
+          import android.view.LayoutInflater
+          import android.view.ViewGroup
+          import androidx.recyclerview.widget.DiffUtil
+          import androidx.recyclerview.widget.ListAdapter
+          import androidx.recyclerview.widget.RecyclerView
+          import coil.load
+          import com.example.iptvplayer.R
+          import com.example.iptvplayer.data.Channel
+          import com.example.iptvplayer.databinding.ItemChannelBinding
+
+          class ChannelAdapter(
+              private val isFavorite: (String) -> Boolean,
+              private val onClick: (position: Int, channel: Channel) -> Unit,
+              private val onLongClick: (position: Int, channel: Channel) -> Unit
+          ) : ListAdapter<Channel, ChannelAdapter.VH>(Diff) {
+
+              class VH(val b: ItemChannelBinding) : RecyclerView.ViewHolder(b.root)
+
+              override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) =
+                  VH(ItemChannelBinding.inflate(LayoutInflater.from(parent.context), parent, false))
+
+              override fun onBindViewHolder(holder: VH, position: Int) {
+                  val c = getItem(position)
+                  holder.b.name.text = if (isFavorite(c.id)) "★ ${c.name}" else c.name
+                  holder.b.logo.load(c.logo) {
+                      placeholder(R.drawable.ic_tv)
+                      error(R.drawable.ic_tv)
+                      fallback(R.drawable.ic_tv)
+                      crossfade(true)
+                  }
+                  holder.b.root.setOnClickListener {
+                      val pos = holder.bindingAdapterPosition
+                      if (pos != RecyclerView.NO_POSITION) onClick(pos, getItem(pos))
+                  }
+                  holder.b.root.setOnLongClickListener {
+                      val pos = holder.bindingAdapterPosition
+                      if (pos != RecyclerView.NO_POSITION) onLongClick(pos, getItem(pos))
+                      true
+                  }
+              }
+
+              private object Diff : DiffUtil.ItemCallback<Channel>() {
+                  override fun areItemsTheSame(a: Channel, b: Channel) = a.id == b.id
+                  override fun areContentsTheSame(a: Channel, b: Channel) = a == b
+              }
+          }
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/java/com/example/iptvplayer/ui'
+          cat > 'app/src/main/java/com/example/iptvplayer/ui/MainActivity.kt' <<'__IPTV_EOF__'
+          package com.example.iptvplayer.ui
+
+          import android.os.Bundle
+          import android.text.InputType
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.Toast
+          import androidx.appcompat.app.AlertDialog
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.view.isVisible
+          import androidx.core.widget.doAfterTextChanged
+          import androidx.lifecycle.lifecycleScope
+          import androidx.recyclerview.widget.GridLayoutManager
+          import androidx.recyclerview.widget.LinearLayoutManager
+          import com.example.iptvplayer.data.Channel
+          import com.example.iptvplayer.data.ChannelStore
+          import com.example.iptvplayer.data.PlaylistRepository
+          import com.example.iptvplayer.databinding.ActivityMainBinding
+          import kotlinx.coroutines.launch
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var b: ActivityMainBinding
+              private lateinit var repo: PlaylistRepository
+              private lateinit var channelAdapter: ChannelAdapter
+              private lateinit var categoryAdapter: CategoryAdapter
+
+              private var all: List<Channel> = emptyList()
+              private var category = CAT_ALL
+              private var query = ""
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  b = ActivityMainBinding.inflate(layoutInflater)
+                  setContentView(b.root)
+                  repo = PlaylistRepository(applicationContext)
+
+                  channelAdapter = ChannelAdapter(
+                      isFavorite = repo::isFavorite,
+                      onClick = { pos, _ -> play(pos) },
+                      onLongClick = { pos, c -> toggleFavorite(pos, c) }
+                  )
+                  val metrics = resources.displayMetrics
+                  val span = (metrics.widthPixels / metrics.density / 170f).toInt().coerceAtLeast(2)
+                  b.rvChannels.layoutManager = GridLayoutManager(this, span)
+                  b.rvChannels.adapter = channelAdapter
+
+                  categoryAdapter = CategoryAdapter { cat ->
+                      category = cat
+                      applyFilter()
+                  }
+                  b.rvCategories.layoutManager =
+                      LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
+                  b.rvCategories.adapter = categoryAdapter
+
+                  b.btnPlaylist.setOnClickListener { askPlaylistUrl() }
+                  b.btnRefresh.setOnClickListener { load(force = true) }
+                  b.search.doAfterTextChanged {
+                      query = it?.toString().orEmpty().trim()
+                      applyFilter()
+                  }
+
+                  if (repo.playlistUrl == null) askPlaylistUrl() else load(force = false)
+              }
+
+              private fun load(force: Boolean) {
+                  if (repo.playlistUrl == null) {
+                      askPlaylistUrl()
+                      return
+                  }
+                  b.progress.isVisible = true
+                  b.status.isVisible = false
+                  lifecycleScope.launch {
+                      val result = runCatching { repo.load(force) }
+                      b.progress.isVisible = false
+                      result.onSuccess { list ->
+                          all = list
+                          category = CAT_ALL
+                          val groups = list.map { it.group }.distinct()
+                          categoryAdapter.submit(listOf(CAT_ALL, CAT_FAV) + groups, category)
+                          applyFilter()
+                          if (list.isEmpty()) showStatus("Playlist kosong atau formatnya tidak dikenali.")
+                          else b.rvChannels.post { b.rvChannels.requestFocus() }
+                      }.onFailure { e ->
+                          all = emptyList()
+                          applyFilter()
+                          showStatus("Gagal memuat playlist: ${e.message}")
+                      }
+                  }
+              }
+
+              private fun applyFilter() {
+                  val list = all.filter { c ->
+                      val inCategory = when (category) {
+                          CAT_ALL -> true
+                          CAT_FAV -> repo.isFavorite(c.id)
+                          else -> c.group == category
+                      }
+                      inCategory && (query.isEmpty() || c.name.contains(query, ignoreCase = true))
+                  }
+                  ChannelStore.queue = list
+                  channelAdapter.submitList(list)
+                  if (all.isNotEmpty()) {
+                      if (list.isEmpty()) showStatus("Tidak ada channel.") else b.status.isVisible = false
+                  }
+              }
+
+              private fun showStatus(msg: String) {
+                  b.status.text = msg
+                  b.status.isVisible = true
+              }
+
+              private fun play(position: Int) {
+                  startActivity(PlayerActivity.intent(this, position))
+              }
+
+              private fun toggleFavorite(position: Int, channel: Channel) {
+                  repo.toggleFavorite(channel.id)
+                  if (category == CAT_FAV) applyFilter() else channelAdapter.notifyItemChanged(position)
+                  val msg = if (repo.isFavorite(channel.id)) "Ditambah ke favorit" else "Dihapus dari favorit"
+                  Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+              }
+
+              private fun askPlaylistUrl() {
+                  val input = EditText(this).apply {
+                      setText(repo.playlistUrl.orEmpty())
+                      hint = "https://contoh.com/playlist.m3u"
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                      setSingleLine()
+                  }
+                  val pad = (20 * resources.displayMetrics.density).toInt()
+                  val box = FrameLayout(this).apply {
+                      setPadding(pad, pad / 2, pad, 0)
+                      addView(input)
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("URL Playlist M3U")
+                      .setView(box)
+                      .setPositiveButton("Simpan") { _, _ ->
+                          val url = input.text.toString().trim()
+                          if (url.startsWith("http://") || url.startsWith("https://")) {
+                              repo.setPlaylist(url)
+                              load(force = true)
+                          } else {
+                              Toast.makeText(this, "URL harus diawali http:// atau https://", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                      .setNegativeButton("Batal", null)
+                      .show()
+              }
+
+              private companion object {
+                  const val CAT_ALL = "Semua"
+                  const val CAT_FAV = "★ Favorit"
+              }
+          }
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/java/com/example/iptvplayer/ui'
+          cat > 'app/src/main/java/com/example/iptvplayer/ui/PlayerActivity.kt' <<'__IPTV_EOF__'
+          package com.example.iptvplayer.ui
+
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Bundle
+          import android.view.KeyEvent
+          import android.view.View
+          import android.view.WindowManager
+          import androidx.annotation.OptIn
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
+          import androidx.core.view.WindowInsetsControllerCompat
+          import androidx.media3.common.C
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.MediaMetadata
+          import androidx.media3.common.MimeTypes
+          import androidx.media3.common.PlaybackException
+          import androidx.media3.common.Player
+          import androidx.media3.common.util.UnstableApi
+          import androidx.media3.datasource.DefaultHttpDataSource
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+          import com.example.iptvplayer.R
+          import com.example.iptvplayer.data.ChannelStore
+          import com.example.iptvplayer.databinding.ActivityPlayerBinding
+
+          @OptIn(UnstableApi::class)
+          class PlayerActivity : AppCompatActivity() {
+
+              private lateinit var b: ActivityPlayerBinding
+              private var player: ExoPlayer? = null
+              private var index = 0
+              private val triedHls = mutableSetOf<String>()
+              private val hideTitle = Runnable { b.title.visibility = View.GONE }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  b = ActivityPlayerBinding.inflate(layoutInflater)
+                  setContentView(b.root)
+
+                  if (ChannelStore.queue.isEmpty()) {
+                      finish()
+                      return
+                  }
+                  index = savedInstanceState?.getInt(STATE_INDEX) ?: intent.getIntExtra(EXTRA_INDEX, 0)
+
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  WindowCompat.setDecorFitsSystemWindows(window, false)
+                  WindowInsetsControllerCompat(window, b.root).apply {
+                      hide(WindowInsetsCompat.Type.systemBars())
+                      systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                  }
+                  b.error.setOnClickListener { retry() }
+              }
+
+              override fun onStart() {
+                  super.onStart()
+                  initPlayer()
+              }
+
+              override fun onStop() {
+                  super.onStop()
+                  releasePlayer()
+              }
+
+              override fun onSaveInstanceState(outState: Bundle) {
+                  super.onSaveInstanceState(outState)
+                  outState.putInt(STATE_INDEX, player?.currentMediaItemIndex ?: index)
+              }
+
+              private fun initPlayer() {
+                  val queue = ChannelStore.queue
+                  if (queue.isEmpty() || player != null) return
+
+                  val http = DefaultHttpDataSource.Factory()
+                      .setAllowCrossProtocolRedirects(true)
+                      .setConnectTimeoutMs(15_000)
+                      .setReadTimeoutMs(15_000)
+                      .setUserAgent("IPTVPlayer/1.0")
+                  val p = ExoPlayer.Builder(this)
+                      .setMediaSourceFactory(DefaultMediaSourceFactory(http))
+                      .build()
+
+                  val items = queue.map { c ->
+                      MediaItem.Builder()
+                          .setMediaId(c.id)
+                          .setUri(c.url)
+                          .setMediaMetadata(MediaMetadata.Builder().setTitle(c.name).build())
+                          .build()
+                  }
+                  p.setMediaItems(items, index.coerceIn(items.indices), C.TIME_UNSET)
+                  p.addListener(object : Player.Listener {
+                      override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                          b.error.visibility = View.GONE
+                          showTitle(mediaItem?.mediaMetadata?.title?.toString().orEmpty())
+                      }
+
+                      override fun onPlaybackStateChanged(state: Int) {
+                          if (state == Player.STATE_READY) b.error.visibility = View.GONE
+                      }
+
+                      override fun onPlayerError(error: PlaybackException) {
+                          // Banyak URL HLS tanpa ekstensi .m3u8: coba sekali sebagai HLS sebelum menyerah.
+                          val pl = player
+                          val cur = pl?.currentMediaItem
+                          if (pl != null && cur != null &&
+                              error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED &&
+                              triedHls.add(cur.mediaId)
+                          ) {
+                              val hls = cur.buildUpon().setMimeType(MimeTypes.APPLICATION_M3U8).build()
+                              pl.replaceMediaItem(pl.currentMediaItemIndex, hls)
+                              pl.prepare()
+                              pl.play()
+                              return
+                          }
+                          b.error.text = getString(R.string.play_error, error.errorCodeName)
+                          b.error.visibility = View.VISIBLE
+                      }
+                  })
+                  b.playerView.player = p
+                  p.prepare()
+                  p.playWhenReady = true
+                  player = p
+                  showTitle(queue[index.coerceIn(queue.indices)].name)
+              }
+
+              private fun releasePlayer() {
+                  player?.let {
+                      index = it.currentMediaItemIndex
+                      it.release()
+                  }
+                  player = null
+                  b.playerView.player = null
+              }
+
+              private fun showTitle(text: String) {
+                  b.title.text = text
+                  b.title.visibility = View.VISIBLE
+                  b.title.removeCallbacks(hideTitle)
+                  b.title.postDelayed(hideTitle, 3000)
+              }
+
+              private fun zap(delta: Int) {
+                  val p = player ?: return
+                  val n = p.mediaItemCount
+                  if (n <= 1) return
+                  val next = (p.currentMediaItemIndex + delta + n) % n
+                  p.seekTo(next, C.TIME_UNSET)
+                  p.prepare()
+                  p.play()
+              }
+
+              private fun retry() {
+                  b.error.visibility = View.GONE
+                  player?.apply {
+                      prepare()
+                      play()
+                  }
+              }
+
+              override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                  if (event.action == KeyEvent.ACTION_DOWN) {
+                      val controllerVisible = b.playerView.isControllerFullyVisible
+                      val errorVisible = b.error.visibility == View.VISIBLE
+                      when (event.keyCode) {
+                          KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_PAGE_UP -> {
+                              zap(-1); return true
+                          }
+                          KeyEvent.KEYCODE_CHANNEL_DOWN, KeyEvent.KEYCODE_PAGE_DOWN -> {
+                              zap(1); return true
+                          }
+                          KeyEvent.KEYCODE_DPAD_UP -> if (!controllerVisible) {
+                              zap(-1); return true
+                          }
+                          KeyEvent.KEYCODE_DPAD_DOWN -> if (!controllerVisible) {
+                              zap(1); return true
+                          }
+                          KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> if (!controllerVisible) {
+                              if (errorVisible) retry() else b.playerView.showController()
+                              return true
+                          }
+                          KeyEvent.KEYCODE_BACK -> if (controllerVisible) {
+                              b.playerView.hideController(); return true
+                          }
+                      }
+                  }
+                  return super.dispatchKeyEvent(event)
+              }
+
+              companion object {
+                  private const val EXTRA_INDEX = "index"
+                  private const val STATE_INDEX = "state_index"
+
+                  fun intent(context: Context, index: Int) =
+                      Intent(context, PlayerActivity::class.java).putExtra(EXTRA_INDEX, index)
+              }
+          }
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/res/drawable'
+          cat > 'app/src/main/res/drawable/banner.xml' <<'__IPTV_EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="320dp"
+              android:height="180dp"
+              android:viewportWidth="320"
+              android:viewportHeight="180">
+              <path android:fillColor="#4F8CFF" android:pathData="M0,0h320v180h-320z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M135,55L135,125L195,90z" />
+          </vector>
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/res/drawable'
+          cat > 'app/src/main/res/drawable/bg_chip.xml' <<'__IPTV_EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <selector xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:state_focused="true">
+                  <shape android:shape="rectangle">
+                      <solid android:color="@color/surface_focus" />
+                      <stroke android:width="3dp" android:color="@color/text" />
+                      <corners android:radius="20dp" />
+                  </shape>
+              </item>
+              <item android:state_selected="true">
+                  <shape android:shape="rectangle">
+                      <solid android:color="@color/accent" />
+                      <stroke android:width="3dp" android:color="@android:color/transparent" />
+                      <corners android:radius="20dp" />
+                  </shape>
+              </item>
+              <item>
+                  <shape android:shape="rectangle">
+                      <solid android:color="@color/surface" />
+                      <stroke android:width="3dp" android:color="@android:color/transparent" />
+                      <corners android:radius="20dp" />
+                  </shape>
+              </item>
+          </selector>
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/res/drawable'
+          cat > 'app/src/main/res/drawable/bg_item.xml' <<'__IPTV_EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <selector xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:state_focused="true">
+                  <shape android:shape="rectangle">
+                      <solid android:color="@color/surface_focus" />
+                      <stroke android:width="3dp" android:color="@color/accent" />
+                      <corners android:radius="10dp" />
+                  </shape>
+              </item>
+              <item android:state_pressed="true">
+                  <shape android:shape="rectangle">
+                      <solid android:color="@color/surface_focus" />
+                      <corners android:radius="10dp" />
+                  </shape>
+              </item>
+              <item>
+                  <shape android:shape="rectangle">
+                      <solid android:color="@color/surface" />
+                      <stroke android:width="3dp" android:color="@android:color/transparent" />
+                      <corners android:radius="10dp" />
+                  </shape>
+              </item>
+          </selector>
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/res/drawable'
+          cat > 'app/src/main/res/drawable/ic_launcher.xml' <<'__IPTV_EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path android:fillColor="#4F8CFF" android:pathData="M0,0h108v108h-108z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M42,32L42,76L78,54z" />
+          </vector>
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/res/drawable'
+          cat > 'app/src/main/res/drawable/ic_tv.xml' <<'__IPTV_EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="48dp"
+              android:height="48dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24"
+              android:tint="#5A6075">
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M21,3H3C1.9,3 1,3.9 1,5v12c0,1.1 0.9,2 2,2h5v2h8v-2h5c1.1,0 1.99,-0.9 1.99,-2L23,5c0,-1.1 -0.9,-2 -2,-2zM21,17H3V5h18v12z" />
+          </vector>
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/res/layout'
+          cat > 'app/src/main/res/layout/activity_main.xml' <<'__IPTV_EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:padding="16dp">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:gravity="center_vertical"
+                  android:orientation="horizontal">
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="@string/app_name"
+                      android:textColor="@color/text"
+                      android:textSize="20sp"
+                      android:textStyle="bold" />
+
+                  <EditText
+                      android:id="@+id/search"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="16dp"
+                      android:layout_weight="1"
+                      android:hint="Cari channel"
+                      android:imeOptions="actionSearch"
+                      android:importantForAutofill="no"
+                      android:inputType="text"
+                      android:maxLines="1"
+                      android:textColor="@color/text"
+                      android:textColorHint="@color/text_dim" />
+
+                  <com.google.android.material.button.MaterialButton
+                      android:id="@+id/btnRefresh"
+                      style="@style/Widget.Material3.Button.TonalButton"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="8dp"
+                      android:text="Muat ulang" />
+
+                  <com.google.android.material.button.MaterialButton
+                      android:id="@+id/btnPlaylist"
+                      style="@style/Widget.Material3.Button.TonalButton"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="8dp"
+                      android:text="Playlist" />
+              </LinearLayout>
+
+              <androidx.recyclerview.widget.RecyclerView
+                  android:id="@+id/rvCategories"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="8dp"
+                  android:clipToPadding="false"
+                  android:paddingVertical="4dp" />
+
+              <FrameLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_marginTop="8dp"
+                  android:layout_weight="1">
+
+                  <androidx.recyclerview.widget.RecyclerView
+                      android:id="@+id/rvChannels"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent"
+                      android:clipToPadding="false" />
+
+                  <ProgressBar
+                      android:id="@+id/progress"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_gravity="center"
+                      android:visibility="gone" />
+
+                  <TextView
+                      android:id="@+id/status"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_gravity="center"
+                      android:gravity="center"
+                      android:padding="24dp"
+                      android:textColor="@color/text_dim"
+                      android:textSize="16sp"
+                      android:visibility="gone" />
+              </FrameLayout>
+
+              <TextView
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:gravity="center"
+                  android:text="Tahan tombol OK / tekan lama untuk favorit"
+                  android:textColor="@color/text_dim"
+                  android:textSize="12sp" />
+          </LinearLayout>
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/res/layout'
+          cat > 'app/src/main/res/layout/activity_player.xml' <<'__IPTV_EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#000000">
+
+              <androidx.media3.ui.PlayerView
+                  android:id="@+id/playerView"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  app:resize_mode="fit"
+                  app:show_buffering="when_playing"
+                  app:use_controller="true" />
+
+              <TextView
+                  android:id="@+id/title"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_gravity="top|start"
+                  android:layout_margin="24dp"
+                  android:background="#99000000"
+                  android:paddingHorizontal="16dp"
+                  android:paddingVertical="8dp"
+                  android:textColor="#FFFFFF"
+                  android:textSize="22sp"
+                  android:visibility="gone" />
+
+              <TextView
+                  android:id="@+id/error"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_gravity="center"
+                  android:background="#CC000000"
+                  android:clickable="true"
+                  android:gravity="center"
+                  android:maxWidth="480dp"
+                  android:padding="20dp"
+                  android:textColor="#FFFFFF"
+                  android:textSize="16sp"
+                  android:visibility="gone" />
+          </FrameLayout>
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/res/layout'
+          cat > 'app/src/main/res/layout/item_category.xml' <<'__IPTV_EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <TextView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
+              android:layout_marginEnd="8dp"
+              android:background="@drawable/bg_chip"
+              android:clickable="true"
+              android:focusable="true"
+              android:focusableInTouchMode="false"
+              android:paddingHorizontal="16dp"
+              android:paddingVertical="8dp"
+              android:textColor="@color/text"
+              android:textSize="14sp" />
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/res/layout'
+          cat > 'app/src/main/res/layout/item_channel.xml' <<'__IPTV_EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:layout_margin="6dp"
+              android:background="@drawable/bg_item"
+              android:clickable="true"
+              android:focusable="true"
+              android:focusableInTouchMode="false"
+              android:orientation="vertical"
+              android:padding="8dp">
+
+              <ImageView
+                  android:id="@+id/logo"
+                  android:layout_width="match_parent"
+                  android:layout_height="80dp"
+                  android:contentDescription="@null"
+                  android:scaleType="fitCenter" />
+
+              <TextView
+                  android:id="@+id/name"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="6dp"
+                  android:ellipsize="end"
+                  android:gravity="center"
+                  android:maxLines="2"
+                  android:minLines="2"
+                  android:textColor="@color/text"
+                  android:textSize="13sp" />
+          </LinearLayout>
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/colors.xml' <<'__IPTV_EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="bg">#0F0F14</color>
+              <color name="surface">#1E1E26</color>
+              <color name="surface_focus">#2E3550</color>
+              <color name="accent">#4F8CFF</color>
+              <color name="text">#FFFFFF</color>
+              <color name="text_dim">#9AA0AE</color>
+          </resources>
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/strings.xml' <<'__IPTV_EOF__'
+          <resources>
+              <string name="app_name">IPTV Player</string>
+              <string name="play_error">Gagal memutar (%1$s). Ketuk atau tekan OK untuk coba lagi, atau ganti channel.</string>
+          </resources>
+          __IPTV_EOF__
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/themes.xml' <<'__IPTV_EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.IPTV" parent="Theme.Material3.Dark.NoActionBar">
+                  <item name="colorPrimary">@color/accent</item>
+                  <item name="android:windowBackground">@color/bg</item>
+                  <item name="android:textColor">@color/text</item>
+              </style>
+          </resources>
+          __IPTV_EOF__
+          cat > 'build.gradle.kts' <<'__IPTV_EOF__'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          __IPTV_EOF__
+          cat > 'gradle.properties' <<'__IPTV_EOF__'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          __IPTV_EOF__
+          mkdir -p 'gradle/wrapper'
+          cat > 'gradle/wrapper/gradle-wrapper.properties' <<'__IPTV_EOF__'
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          __IPTV_EOF__
+          cat > 'settings.gradle.kts' <<'__IPTV_EOF__'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "IPTVPlayer"
+          include(":app")
+          __IPTV_EOF__
+
+      - name: Accept SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk IPTVPlayer.apk
+          gh release create "apk-${{ github.run_number }}" IPTVPlayer.apk \
+            --title "IPTV Player #${{ github.run_number }}" \
+            --notes "Unduh IPTVPlayer.apk lalu instal."
